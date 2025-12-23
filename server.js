@@ -14,10 +14,20 @@ const chokidar = require('chokidar');
 // Configuration
 const PORT = process.env.PORT || 3456;
 const CLAUDE_TMP_DIR = '/tmp/claude';
+const GREG_LEDGER_FILE = '/tmp/greg-agent-ledger.jsonl';
 const PUBLIC_DIR = path.join(__dirname, 'public');
 
 // Store for tasks
 const tasks = new Map();
+
+// Store for Greg features (grouped by feature_id)
+const features = new Map();
+
+// Store for Greg phases (individual phase records)
+const phases = new Map();
+
+// Track which task files we've already parsed for Greg data
+const parsedGregTasks = new Set();
 
 // MIME types for static files
 const MIME_TYPES = {
@@ -28,6 +38,278 @@ const MIME_TYPES = {
   '.png': 'image/png',
   '.ico': 'image/x-icon',
 };
+
+/**
+ * Parse GREG_PHASE_OUTPUT block from task file content
+ * Returns parsed data or null if not a Greg task
+ */
+function parseGregPhaseFromContent(content, taskId) {
+  try {
+    // Look for [GREG_PHASE_OUTPUT]...[/GREG_PHASE_OUTPUT] block
+    const match = content.match(/\[GREG_PHASE_OUTPUT\]([\s\S]*?)\[\/GREG_PHASE_OUTPUT\]/);
+    if (!match) return null;
+
+    const block = match[1];
+
+    // Parse YAML-like fields from the block
+    const parseField = (field) => {
+      const regex = new RegExp(`^${field}:\\s*(.*)$`, 'm');
+      const m = block.match(regex);
+      return m ? m[1].trim() : null;
+    };
+
+    // Parse nested data fields (simplified)
+    const parseNestedField = (parentField, childField) => {
+      const parentMatch = block.match(new RegExp(`^${parentField}:[\\s\\S]*?^\\s{2}${childField}:\\s*(.*)$`, 'm'));
+      return parentMatch ? parentMatch[1].trim() : null;
+    };
+
+    const phaseId = parseField('phase_id');
+    const featureId = parseField('feature_id');
+    const mode = parseField('mode');
+    const status = parseField('status');
+    const nextPhase = parseField('next_phase');
+    const error = parseField('error');
+
+    // Try to get summary from results
+    const summaryMatch = block.match(/results:[\s\S]*?summary:\s*"([^"]+)"/);
+    const summary = summaryMatch ? summaryMatch[1] : null;
+
+    return {
+      phase_id: phaseId || `task_${taskId}`,
+      feature_id: featureId,
+      mode: mode || 'unknown',
+      status: status || 'unknown',
+      next_phase: nextPhase || 'none',
+      error: error === 'null' ? null : error,
+      summary: summary,
+      agent_id: taskId,
+      timestamp: new Date().toISOString(),
+      source: 'task_file', // Mark as parsed from task file vs ledger
+    };
+  } catch (e) {
+    console.error('Error parsing GREG_PHASE_OUTPUT:', e.message);
+    return null;
+  }
+}
+
+/**
+ * Scan all task output files for Greg phase data
+ * This is a fallback when ledger file is not populated
+ */
+function scanTaskFilesForGregData() {
+  if (!fs.existsSync(CLAUDE_TMP_DIR)) {
+    return;
+  }
+
+  const findOutputFiles = (dir) => {
+    const files = [];
+    try {
+      const entries = fs.readdirSync(dir, { withFileTypes: true });
+      for (const entry of entries) {
+        const fullPath = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          files.push(...findOutputFiles(fullPath));
+        } else if (entry.name.endsWith('.output')) {
+          files.push(fullPath);
+        }
+      }
+    } catch (e) {
+      // Ignore permission errors
+    }
+    return files;
+  };
+
+  const outputFiles = findOutputFiles(CLAUDE_TMP_DIR);
+  let newGregTasksFound = 0;
+
+  for (const filePath of outputFiles) {
+    const taskId = path.basename(filePath, '.output');
+
+    // Skip if already parsed
+    if (parsedGregTasks.has(taskId)) {
+      continue;
+    }
+
+    try {
+      const content = fs.readFileSync(filePath, 'utf-8');
+      const gregData = parseGregPhaseFromContent(content, taskId);
+
+      if (gregData && gregData.feature_id) {
+        parsedGregTasks.add(taskId);
+        newGregTasksFound++;
+
+        // Add file stats
+        const stats = fs.statSync(filePath);
+        gregData.timestamp = stats.mtime.toISOString();
+
+        // Store phase
+        const phaseId = gregData.phase_id;
+        if (!phases.has(phaseId)) {
+          phases.set(phaseId, {
+            ...gregData,
+            id: phaseId,
+          });
+        }
+
+        // Update feature
+        const featureId = gregData.feature_id;
+        if (!features.has(featureId)) {
+          features.set(featureId, {
+            id: featureId,
+            phases: [],
+            status: 'running',
+            currentPhase: null,
+            retryCount: 0,
+            startTime: gregData.timestamp,
+            lastUpdate: gregData.timestamp,
+          });
+        }
+
+        const feature = features.get(featureId);
+
+        // Check if this phase already exists in feature
+        const existingPhaseIdx = feature.phases.findIndex(p => p.phase_id === phaseId || p.agent_id === taskId);
+        if (existingPhaseIdx === -1) {
+          feature.phases.push(gregData);
+        } else {
+          feature.phases[existingPhaseIdx] = gregData;
+        }
+
+        feature.lastUpdate = gregData.timestamp;
+        feature.currentPhase = gregData.phase_id;
+
+        // Update feature status based on latest phase
+        if (gregData.status === 'completed' && gregData.next_phase === 'none') {
+          feature.status = 'completed';
+        } else if (gregData.status === 'failed') {
+          feature.status = 'failed';
+        } else if (gregData.status === 'needs_retry') {
+          feature.status = 'retrying';
+          feature.retryCount = (feature.retryCount || 0) + 1;
+        } else {
+          feature.status = 'running';
+        }
+
+        // Determine phase type
+        if (gregData.phase_id) {
+          if (gregData.phase_id.startsWith('plan_')) feature.lastPhaseType = 'plan';
+          else if (gregData.phase_id.startsWith('implement_')) feature.lastPhaseType = 'implement';
+          else if (gregData.phase_id.startsWith('validate_')) feature.lastPhaseType = 'validate';
+          else if (gregData.phase_id.startsWith('complete_')) feature.lastPhaseType = 'complete';
+          else if (gregData.phase_id.startsWith('simple_')) feature.lastPhaseType = 'simple';
+        }
+      }
+    } catch (e) {
+      // Ignore read errors
+    }
+  }
+
+  if (newGregTasksFound > 0) {
+    console.log(`Found ${newGregTasksFound} new Greg tasks from output files`);
+  }
+}
+
+/**
+ * Parse the Greg ledger file and update features/phases
+ * Also scans task output files as a fallback source
+ */
+function parseGregLedger() {
+  // If ledger doesn't exist, still scan task files
+  if (!fs.existsSync(GREG_LEDGER_FILE)) {
+    console.log('Greg ledger file not found, scanning task files for Greg data...');
+    scanTaskFilesForGregData();
+    return;
+  }
+
+  try {
+    const content = fs.readFileSync(GREG_LEDGER_FILE, 'utf-8');
+    const lines = content.trim().split('\n').filter(l => l.trim());
+
+    // Clear existing data
+    phases.clear();
+    features.clear();
+
+    for (const line of lines) {
+      try {
+        const entry = JSON.parse(line);
+        const phaseId = entry.phase_id || entry.agent_id;
+
+        // Store phase
+        phases.set(phaseId, {
+          ...entry,
+          id: phaseId,
+        });
+
+        // Group by feature
+        const featureId = entry.feature_id;
+        if (featureId) {
+          if (!features.has(featureId)) {
+            features.set(featureId, {
+              id: featureId,
+              phases: [],
+              status: 'running',
+              currentPhase: null,
+              retryCount: 0,
+              startTime: entry.timestamp,
+              lastUpdate: entry.timestamp,
+            });
+          }
+
+          const feature = features.get(featureId);
+          feature.phases.push(entry);
+          feature.lastUpdate = entry.timestamp;
+          feature.currentPhase = entry.phase_id;
+
+          // Update feature status based on latest phase
+          if (entry.status === 'completed' && entry.next_phase === 'none') {
+            feature.status = 'completed';
+          } else if (entry.status === 'failed') {
+            feature.status = 'failed';
+          } else if (entry.status === 'needs_retry') {
+            feature.status = 'retrying';
+            feature.retryCount = (feature.retryCount || 0) + 1;
+          } else {
+            feature.status = 'running';
+          }
+
+          // Determine phase type
+          if (entry.phase_id) {
+            if (entry.phase_id.startsWith('plan_')) feature.lastPhaseType = 'plan';
+            else if (entry.phase_id.startsWith('implement_')) feature.lastPhaseType = 'implement';
+            else if (entry.phase_id.startsWith('validate_')) feature.lastPhaseType = 'validate';
+            else if (entry.phase_id.startsWith('complete_')) feature.lastPhaseType = 'complete';
+            else if (entry.phase_id.startsWith('simple_')) feature.lastPhaseType = 'simple';
+          }
+        }
+      } catch (e) {
+        console.error('Error parsing ledger line:', e.message);
+      }
+    }
+
+    console.log(`Parsed Greg ledger: ${phases.size} phases, ${features.size} features`);
+  } catch (error) {
+    console.error('Error reading Greg ledger:', error.message);
+  }
+
+  // Always scan task files as fallback/supplement
+  // This catches Greg tasks that weren't recorded to the ledger
+  scanTaskFilesForGregData();
+}
+
+/**
+ * Get feature statistics
+ */
+function getFeatureStats() {
+  const featureArray = Array.from(features.values());
+  return {
+    total: featureArray.length,
+    running: featureArray.filter(f => f.status === 'running').length,
+    completed: featureArray.filter(f => f.status === 'completed').length,
+    failed: featureArray.filter(f => f.status === 'failed').length,
+    retrying: featureArray.filter(f => f.status === 'retrying').length,
+  };
+}
 
 /**
  * Parse a task output file and extract metadata
@@ -101,7 +383,11 @@ function parseTaskFile(filePath) {
       ? `${toolCalls.length} tool calls`
       : 'No tool calls recorded';
 
-    return {
+    // Check for Greg phase data in the content
+    const gregData = parseGregPhaseFromContent(content, taskId);
+    const isGregTask = gregData && gregData.feature_id;
+
+    const task = {
       id: taskId,
       path: filePath,
       workingDir: workingDir.replace(/-/g, '/').replace(/^\//, ''),
@@ -117,6 +403,19 @@ function parseTaskFile(filePath) {
       size: stats.size,
       contentPreview: content.slice(0, 2000),
     };
+
+    // Add Greg-specific data if this is a Greg task
+    if (isGregTask) {
+      task.isGregTask = true;
+      task.featureId = gregData.feature_id;
+      task.phaseId = gregData.phase_id;
+      task.gregStatus = gregData.status;
+      task.gregMode = gregData.mode;
+      task.gregSummary = gregData.summary;
+      task.nextPhase = gregData.next_phase;
+    }
+
+    return task;
   } catch (error) {
     console.error(`Error parsing task file ${filePath}:`, error.message);
     return null;
@@ -175,6 +474,32 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // Handle API endpoint for Greg features
+  if (req.url === '/api/features') {
+    parseGregLedger(); // Refresh ledger data
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      features: Array.from(features.values()),
+      phases: Array.from(phases.values()),
+      stats: getFeatureStats(),
+    }));
+    return;
+  }
+
+  // Handle API endpoint for combined data
+  if (req.url === '/api/all') {
+    parseGregLedger(); // Refresh ledger data
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      tasks: Array.from(tasks.values()),
+      taskStats: getStats(),
+      features: Array.from(features.values()),
+      phases: Array.from(phases.values()),
+      featureStats: getFeatureStats(),
+    }));
+    return;
+  }
+
   // Serve static files
   let filePath = path.join(PUBLIC_DIR, req.url === '/' ? 'index.html' : req.url);
   const ext = path.extname(filePath);
@@ -223,11 +548,17 @@ function broadcast(message) {
 wss.on('connection', (ws) => {
   console.log('Client connected');
 
+  // Refresh ledger data
+  parseGregLedger();
+
   // Send initial state
   ws.send(JSON.stringify({
     type: 'init',
     tasks: Array.from(tasks.values()),
     stats: getStats(),
+    features: Array.from(features.values()),
+    phases: Array.from(phases.values()),
+    featureStats: getFeatureStats(),
   }));
 
   ws.on('close', () => {
@@ -281,6 +612,7 @@ function setupWatcher() {
 }
 
 function initWatcher() {
+  // Watch task output files
   const watcher = chokidar.watch(`${CLAUDE_TMP_DIR}/**/tasks/*.output`, {
     persistent: true,
     ignoreInitial: false,
@@ -289,6 +621,42 @@ function initWatcher() {
       stabilityThreshold: 500,
       pollInterval: 100,
     },
+  });
+
+  // Also watch Greg ledger file
+  const ledgerWatcher = chokidar.watch(GREG_LEDGER_FILE, {
+    persistent: true,
+    ignoreInitial: true,
+    awaitWriteFinish: {
+      stabilityThreshold: 300,
+      pollInterval: 100,
+    },
+  });
+
+  ledgerWatcher.on('add', () => {
+    console.log('Greg ledger file created');
+    parseGregLedger();
+    broadcast({
+      type: 'features_updated',
+      features: Array.from(features.values()),
+      phases: Array.from(phases.values()),
+      featureStats: getFeatureStats(),
+    });
+  });
+
+  ledgerWatcher.on('change', () => {
+    console.log('Greg ledger file updated');
+    parseGregLedger();
+    broadcast({
+      type: 'features_updated',
+      features: Array.from(features.values()),
+      phases: Array.from(phases.values()),
+      featureStats: getFeatureStats(),
+    });
+  });
+
+  ledgerWatcher.on('error', (error) => {
+    console.error('Ledger watcher error:', error);
   });
 
   watcher.on('add', (filePath) => {
@@ -339,17 +707,20 @@ function initWatcher() {
 // Start server
 server.listen(PORT, () => {
   console.log(`
-╔══════════════════════════════════════════════════════════╗
-║                                                          ║
-║   CLAUDE CODE AGENT MONITOR                              ║
-║                                                          ║
-║   Server running at http://localhost:${PORT}               ║
-║   Watching: ${CLAUDE_TMP_DIR.padEnd(38)}    ║
-║                                                          ║
-╚══════════════════════════════════════════════════════════╝
+╔══════════════════════════════════════════════════════════════╗
+║                                                              ║
+║   CLAUDE CODE AGENT MONITOR v2.0                             ║
+║   Now with Greg Multi-Phase Tracking!                        ║
+║                                                              ║
+║   Server running at http://localhost:${PORT}                   ║
+║   Watching tasks:   ${CLAUDE_TMP_DIR.padEnd(35)}    ║
+║   Watching ledger:  ${GREG_LEDGER_FILE.padEnd(35)}    ║
+║                                                              ║
+╚══════════════════════════════════════════════════════════════╝
 `);
 
   scanExistingTasks();
+  parseGregLedger();
   setupWatcher();
 });
 
