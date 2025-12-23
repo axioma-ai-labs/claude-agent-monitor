@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Claude Code Agent Monitor</title>
+  <link rel="stylesheet" href="styles.css">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>&#x1F916;</text></svg>">
+</head>
+<body>
+  <div class="app">
+    <!-- Header -->
+    <header class="header">
+      <div class="header-left">
+        <h1 class="title">
+          <span class="prompt">&gt;</span> CLAUDE CODE AGENT MONITOR
+        </h1>
+        <span class="version">v1.0.0</span>
+      </div>
+      <div class="header-right">
+        <div class="connection-status" id="connection-status">
+          <span class="status-dot"></span>
+          <span class="status-text">Connecting...</span>
+        </div>
+        <div class="last-update" id="last-update">
+          Last update: --:--:--
+        </div>
+      </div>
+    </header>
+
+    <!-- Stats Bar -->
+    <div class="stats-bar">
+      <div class="stat" data-type="total">
+        <span class="stat-value" id="stat-total">0</span>
+        <span class="stat-label">TOTAL</span>
+      </div>
+      <div class="stat" data-type="running">
+        <span class="stat-value" id="stat-running">0</span>
+        <span class="stat-label">RUNNING</span>
+      </div>
+      <div class="stat" data-type="completed">
+        <span class="stat-value" id="stat-completed">0</span>
+        <span class="stat-label">COMPLETED</span>
+      </div>
+      <div class="stat" data-type="error">
+        <span class="stat-value" id="stat-error">0</span>
+        <span class="stat-label">ERROR</span>
+      </div>
+    </div>
+
+    <!-- Main Content -->
+    <main class="main">
+      <!-- Task List -->
+      <section class="task-list-section">
+        <div class="section-header">
+          <h2>
+            <span class="prompt">&gt;</span> Active Tasks
+          </h2>
+          <div class="filter-controls">
+            <button class="filter-btn active" data-filter="all">ALL</button>
+            <button class="filter-btn" data-filter="running">RUNNING</button>
+            <button class="filter-btn" data-filter="completed">COMPLETED</button>
+            <button class="filter-btn" data-filter="error">ERROR</button>
+          </div>
+        </div>
+        <div class="task-list" id="task-list">
+          <div class="empty-state" id="empty-state">
+            <pre class="ascii-art">
+    _____
+   /     \
+  | () () |
+   \  ^  /
+    |||||
+    |||||
+            </pre>
+            <p>No tasks found</p>
+            <p class="hint">Waiting for background agents to start...</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Task Detail Panel -->
+      <aside class="task-detail-panel" id="task-detail-panel">
+        <div class="panel-header">
+          <h3>
+            <span class="prompt">&gt;</span> Task Details
+          </h3>
+          <button class="close-btn" id="close-detail">[X]</button>
+        </div>
+        <div class="panel-content" id="panel-content">
+          <p class="hint">Select a task to view details</p>
+        </div>
+      </aside>
+    </main>
+
+    <!-- Footer -->
+    <footer class="footer">
+      <span>Watching: <code>/tmp/claude/</code></span>
+      <span>|</span>
+      <span>WebSocket: <code id="ws-url">ws://localhost:3456</code></span>
+    </footer>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
