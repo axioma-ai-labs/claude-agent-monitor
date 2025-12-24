@@ -1,3 +1,5 @@
 node_modules/
+bin/
+.monitor.pid
 .DS_Store
 *.log
