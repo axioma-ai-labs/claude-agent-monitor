@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+
+# Claude Agent Monitor - Combined Server + Tunnel
+# Usage: ./bin/serve [--local|--remote]
+#
+# Modes:
+#   --local   Start server only (default if no tunnel configured)
+#   --remote  Start server + Cloudflare tunnel (default if tunnel configured)
+
+set -e
+
+SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
+PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
+PORT="${PORT:-3456}"
+TUNNEL_CONFIG="$PROJECT_DIR/.tunnel/cloudflare.env"
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+NC='\033[0m'
+
+# PIDs for cleanup
+SERVER_PID=""
+TUNNEL_PID=""
+
+cleanup() {
+  echo ""
+  echo -e "${YELLOW}Shutting down...${NC}"
+
+  if [ -n "$TUNNEL_PID" ] && kill -0 "$TUNNEL_PID" 2>/dev/null; then
+    kill "$TUNNEL_PID" 2>/dev/null || true
+    echo -e "${GREEN}[OK]${NC} Tunnel stopped"
+  fi
+
+  if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
+    kill "$SERVER_PID" 2>/dev/null || true
+    echo -e "${GREEN}[OK]${NC} Server stopped"
+  fi
+
+  # Clean up any background jobs
+  jobs -p | xargs -r kill 2>/dev/null || true
+
+  echo -e "${GREEN}Goodbye!${NC}"
+  exit 0
+}
+
+trap cleanup SIGINT SIGTERM
+
+# Determine mode
+MODE="auto"
+case "${1:-}" in
+  --local|-l)
+    MODE="local"
+    ;;
+  --remote|-r)
+    MODE="remote"
+    ;;
+  --help|-h)
+    echo "Usage: $0 [--local|--remote]"
+    echo ""
+    echo "Modes:"
+    echo "  --local, -l   Start server only (localhost:$PORT)"
+    echo "  --remote, -r  Start server + Cloudflare tunnel"
+    echo "  (no args)     Auto-detect (remote if tunnel configured)"
+    exit 0
+    ;;
+esac
+
+# Auto-detect mode
+if [ "$MODE" = "auto" ]; then
+  if [ -f "$TUNNEL_CONFIG" ] && command -v cloudflared &> /dev/null; then
+    MODE="remote"
+  else
+    MODE="local"
+  fi
+fi
+
+# Print header
+echo ""
+echo -e "${BOLD}${CYAN}╔══════════════════════════════════════════════════════════════╗${NC}"
+echo -e "${BOLD}${CYAN}║${NC}                                                              ${BOLD}${CYAN}║${NC}"
+echo -e "${BOLD}${CYAN}║${NC}   ${BOLD}CLAUDE AGENT MONITOR${NC}                                      ${BOLD}${CYAN}║${NC}"
+echo -e "${BOLD}${CYAN}║${NC}                                                              ${BOLD}${CYAN}║${NC}"
+
+if [ "$MODE" = "remote" ]; then
+  # Load tunnel config
+  if [ -f "$TUNNEL_CONFIG" ]; then
+    source "$TUNNEL_CONFIG"
+    echo -e "${BOLD}${CYAN}║${NC}   ${GREEN}Local:${NC}   http://localhost:${PORT}                            ${BOLD}${CYAN}║${NC}"
+    echo -e "${BOLD}${CYAN}║${NC}   ${GREEN}Remote:${NC}  https://${HOSTNAME}$(printf '%*s' $((26 - ${#HOSTNAME})) '')${BOLD}${CYAN}║${NC}"
+  else
+    echo -e "${BOLD}${CYAN}║${NC}   ${GREEN}Local:${NC}   http://localhost:${PORT}                            ${BOLD}${CYAN}║${NC}"
+    echo -e "${BOLD}${CYAN}║${NC}   ${GREEN}Remote:${NC}  (quick tunnel URL below)                      ${BOLD}${CYAN}║${NC}"
+  fi
+else
+  echo -e "${BOLD}${CYAN}║${NC}   ${GREEN}Local:${NC}   http://localhost:${PORT}                            ${BOLD}${CYAN}║${NC}"
+  echo -e "${BOLD}${CYAN}║${NC}   ${YELLOW}Remote:${NC}  disabled (use --remote to enable)             ${BOLD}${CYAN}║${NC}"
+fi
+
+echo -e "${BOLD}${CYAN}║${NC}                                                              ${BOLD}${CYAN}║${NC}"
+echo -e "${BOLD}${CYAN}║${NC}   Press ${BOLD}Ctrl+C${NC} to stop                                       ${BOLD}${CYAN}║${NC}"
+echo -e "${BOLD}${CYAN}║${NC}                                                              ${BOLD}${CYAN}║${NC}"
+echo -e "${BOLD}${CYAN}╚══════════════════════════════════════════════════════════════╝${NC}"
+echo ""
+
+# Start server
+cd "$PROJECT_DIR"
+echo -e "${BLUE}[SERVER]${NC} Starting Node.js server..."
+node server.js &
+SERVER_PID=$!
+
+# Wait for server to be ready
+sleep 1
+if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+  echo -e "${RED}[ERROR]${NC} Server failed to start"
+  exit 1
+fi
+echo -e "${GREEN}[SERVER]${NC} Running on http://localhost:${PORT}"
+
+# Start tunnel if remote mode
+if [ "$MODE" = "remote" ]; then
+  echo ""
+
+  if ! command -v cloudflared &> /dev/null; then
+    echo -e "${YELLOW}[TUNNEL]${NC} cloudflared not installed"
+    echo -e "${YELLOW}[TUNNEL]${NC} Install with: brew install cloudflare/cloudflare/cloudflared"
+    echo ""
+    echo -e "${YELLOW}Running in local-only mode${NC}"
+  elif [ -f "$TUNNEL_CONFIG" ]; then
+    source "$TUNNEL_CONFIG"
+    echo -e "${BLUE}[TUNNEL]${NC} Starting Cloudflare tunnel: ${TUNNEL_NAME}"
+
+    # Run tunnel in background, capture output
+    cloudflared tunnel run --url "http://localhost:$PORT" "$TUNNEL_NAME" 2>&1 | while read line; do
+      # Filter and format tunnel output
+      if echo "$line" | grep -q "Registered tunnel connection"; then
+        echo -e "${GREEN}[TUNNEL]${NC} Connected! Access at https://${HOSTNAME}"
+      elif echo "$line" | grep -q "error\|Error\|ERROR"; then
+        echo -e "${RED}[TUNNEL]${NC} $line"
+      fi
+    done &
+    TUNNEL_PID=$!
+  else
+    echo -e "${BLUE}[TUNNEL]${NC} Starting quick Cloudflare tunnel..."
+    echo -e "${YELLOW}[TUNNEL]${NC} Tip: Run './bin/tunnel setup' for a persistent subdomain"
+    echo ""
+
+    # Quick tunnel shows URL in output
+    cloudflared tunnel --url "http://localhost:$PORT" 2>&1 | while read line; do
+      if echo "$line" | grep -q "https://.*trycloudflare.com"; then
+        URL=$(echo "$line" | grep -o 'https://[^ ]*trycloudflare.com[^ ]*')
+        echo -e "${GREEN}[TUNNEL]${NC} Remote URL: ${BOLD}${URL}${NC}"
+      elif echo "$line" | grep -q "error\|Error\|ERROR"; then
+        echo -e "${RED}[TUNNEL]${NC} $line"
+      fi
+    done &
+    TUNNEL_PID=$!
+  fi
+fi
+
+echo ""
+echo -e "${GREEN}Ready!${NC} Watching for agent activity..."
+echo ""
+
+# Wait for server (main process)
+wait $SERVER_PID

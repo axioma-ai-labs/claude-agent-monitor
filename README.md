@@ -43,8 +43,33 @@ npm install
 
 ## Running the Monitor
 
+### Quick Start (with Remote Access)
+
 ```bash
-npm start
+# Start server + Cloudflare tunnel together
+./bin/serve
+
+# Or use the alias (after sourcing ~/.zshrc)
+monitor-serve
+```
+
+This auto-detects if you have a tunnel configured and enables remote access automatically.
+
+### Local Only
+
+```bash
+./bin/serve --local
+# or
+monitor-local
+```
+
+### Background Server (daemon mode)
+
+```bash
+./bin/monitor start    # Start in background
+./bin/monitor stop     # Stop
+./bin/monitor status   # Check status
+./bin/monitor logs     # Tail logs
 ```
 
 Then open http://localhost:3456 in your browser.
@@ -134,6 +159,104 @@ The client automatically attempts to reconnect up to 10 times with 3-second dela
 1. Check server console for file change events
 2. Verify WebSocket connection status in UI
 3. Try refreshing the page
+
+## Remote Access
+
+Access the dashboard from your phone or other devices while away from your computer.
+
+### Quick Start
+
+```bash
+# Auto-detect and start best available tunnel
+./bin/tunnel
+```
+
+### Option 1: Cloudflare Tunnel (Recommended)
+
+Free, no rate limits, persistent subdomain on your own domain.
+
+**Setup (one-time):**
+
+```bash
+# 1. Install cloudflared
+brew install cloudflare/cloudflare/cloudflared
+
+# 2. Authenticate with Cloudflare
+cloudflared tunnel login
+
+# 3. Setup persistent tunnel with your subdomain
+./bin/tunnel setup
+# Follow prompts to set tunnel name, subdomain, and domain
+# Example: monitor.yourdomain.com
+```
+
+**Usage:**
+
+```bash
+# Start the tunnel
+./bin/tunnel cloudflare
+
+# Or just use auto-detect
+./bin/tunnel
+```
+
+Your dashboard will be at `https://monitor.yourdomain.com` (or whatever subdomain you chose).
+
+### Option 2: Tailscale
+
+Free VPN mesh network. Secure, private access without exposing to public internet.
+
+**Setup:**
+
+1. Install Tailscale on your Mac: https://tailscale.com/download
+2. Install Tailscale on your phone
+3. Log in to same account on both devices
+
+**Usage:**
+
+```bash
+# Check Tailscale IP
+./bin/tunnel tailscale
+
+# Access from phone via Tailscale IP
+# Example: http://100.x.x.x:3456
+```
+
+### Option 3: LocalTunnel
+
+Open source alternative, temporary URLs.
+
+```bash
+# Start LocalTunnel
+./bin/tunnel localtunnel
+
+# Or with npx directly
+npx localtunnel --port 3456
+```
+
+### Tunnel Commands
+
+```bash
+./bin/tunnel              # Auto-detect best tunnel
+./bin/tunnel cloudflare   # Start Cloudflare tunnel
+./bin/tunnel tailscale    # Show Tailscale info
+./bin/tunnel localtunnel  # Start LocalTunnel
+./bin/tunnel setup        # Interactive Cloudflare setup
+./bin/tunnel status       # Show available providers
+./bin/tunnel stop         # Stop background tunnel
+./bin/tunnel help         # Show all options
+```
+
+### Security Considerations
+
+- **Cloudflare Tunnel**: Traffic encrypted, protected by Cloudflare. Consider adding [Access policies](https://developers.cloudflare.com/cloudflare-one/policies/access/) for authentication.
+- **Tailscale**: Private VPN, not exposed to public internet. Most secure option.
+- **LocalTunnel**: Public URL, no auth by default. Only use for temporary access.
+
+For production use, consider adding authentication:
+- Cloudflare Access (SSO/email verification)
+- HTTP Basic Auth (add to server.js)
+- Tailscale (inherently private)
 
 ## License
 

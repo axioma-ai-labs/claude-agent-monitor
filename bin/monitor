@@ -1,0 +1,350 @@
+#!/usr/bin/env bash
+
+# Claude Agent Monitor - Background Server + Tunnel Manager
+# Usage: ./bin/monitor start|stop|status|logs|restart
+
+set -e
+
+SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
+PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
+
+# Server config
+SERVER_PID_FILE="$PROJECT_DIR/.monitor.pid"
+SERVER_LOG_FILE="$PROJECT_DIR/.monitor.log"
+
+# Tunnel config
+TUNNEL_PID_FILE="$PROJECT_DIR/.tunnel.pid"
+TUNNEL_LOG_FILE="$PROJECT_DIR/.tunnel.log"
+TUNNEL_CONFIG="$PROJECT_DIR/.tunnel/cloudflare.env"
+
+PORT="${PORT:-3456}"
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+NC='\033[0m'
+
+#=============================================================================
+# Helper Functions
+#=============================================================================
+
+is_tunnel_available() {
+  # Check if cloudflared is installed and tunnel is configured
+  if command -v cloudflared &> /dev/null && [ -f "$TUNNEL_CONFIG" ]; then
+    return 0
+  fi
+  return 1
+}
+
+get_tunnel_url() {
+  if [ -f "$TUNNEL_CONFIG" ]; then
+    source "$TUNNEL_CONFIG"
+    echo "https://${HOSTNAME}"
+  else
+    echo "(not configured)"
+  fi
+}
+
+#=============================================================================
+# Server Management
+#=============================================================================
+
+start_server() {
+  if [ -f "$SERVER_PID_FILE" ]; then
+    existing_pid=$(cat "$SERVER_PID_FILE")
+    if kill -0 "$existing_pid" 2>/dev/null; then
+      echo -e "${YELLOW}[SERVER]${NC} Already running (PID: $existing_pid)"
+      return 0
+    fi
+  fi
+
+  echo -e "${BLUE}[SERVER]${NC} Starting..."
+  cd "$PROJECT_DIR"
+  nohup node server.js > "$SERVER_LOG_FILE" 2>&1 &
+  echo $! > "$SERVER_PID_FILE"
+  sleep 1
+
+  if [ -f "$SERVER_PID_FILE" ]; then
+    pid=$(cat "$SERVER_PID_FILE")
+    if kill -0 "$pid" 2>/dev/null; then
+      echo -e "${GREEN}[SERVER]${NC} Started (PID: $pid)"
+      echo -e "${GREEN}[SERVER]${NC} Local: http://localhost:${PORT}"
+      return 0
+    fi
+  fi
+
+  echo -e "${RED}[SERVER]${NC} Failed to start"
+  return 1
+}
+
+stop_server() {
+  if [ ! -f "$SERVER_PID_FILE" ]; then
+    echo -e "${YELLOW}[SERVER]${NC} Not running"
+    return 0
+  fi
+
+  pid=$(cat "$SERVER_PID_FILE")
+  if kill -0 "$pid" 2>/dev/null; then
+    echo -e "${BLUE}[SERVER]${NC} Stopping (PID: $pid)..."
+    kill "$pid" 2>/dev/null || true
+    rm -f "$SERVER_PID_FILE"
+    echo -e "${GREEN}[SERVER]${NC} Stopped"
+  else
+    echo -e "${YELLOW}[SERVER]${NC} Process not found, cleaning up..."
+    rm -f "$SERVER_PID_FILE"
+  fi
+}
+
+server_status() {
+  if [ ! -f "$SERVER_PID_FILE" ]; then
+    echo -e "${RED}[SERVER]${NC} Not running"
+    return 1
+  fi
+
+  pid=$(cat "$SERVER_PID_FILE")
+  if kill -0 "$pid" 2>/dev/null; then
+    echo -e "${GREEN}[SERVER]${NC} Running (PID: $pid) - http://localhost:${PORT}"
+    return 0
+  else
+    echo -e "${RED}[SERVER]${NC} Not running (stale PID file)"
+    rm -f "$SERVER_PID_FILE"
+    return 1
+  fi
+}
+
+#=============================================================================
+# Tunnel Management
+#=============================================================================
+
+start_tunnel() {
+  if ! is_tunnel_available; then
+    echo -e "${YELLOW}[TUNNEL]${NC} Not configured (run ./bin/tunnel setup)"
+    return 0
+  fi
+
+  if [ -f "$TUNNEL_PID_FILE" ]; then
+    existing_pid=$(cat "$TUNNEL_PID_FILE")
+    if kill -0 "$existing_pid" 2>/dev/null; then
+      echo -e "${YELLOW}[TUNNEL]${NC} Already running (PID: $existing_pid)"
+      return 0
+    fi
+  fi
+
+  source "$TUNNEL_CONFIG"
+  echo -e "${BLUE}[TUNNEL]${NC} Starting Cloudflare tunnel: ${TUNNEL_NAME}..."
+
+  nohup cloudflared tunnel run --url "http://localhost:$PORT" "$TUNNEL_NAME" > "$TUNNEL_LOG_FILE" 2>&1 &
+  echo $! > "$TUNNEL_PID_FILE"
+  sleep 2
+
+  if [ -f "$TUNNEL_PID_FILE" ]; then
+    pid=$(cat "$TUNNEL_PID_FILE")
+    if kill -0 "$pid" 2>/dev/null; then
+      echo -e "${GREEN}[TUNNEL]${NC} Started (PID: $pid)"
+      echo -e "${GREEN}[TUNNEL]${NC} Remote: https://${HOSTNAME}"
+      return 0
+    fi
+  fi
+
+  echo -e "${RED}[TUNNEL]${NC} Failed to start"
+  return 1
+}
+
+stop_tunnel() {
+  if [ ! -f "$TUNNEL_PID_FILE" ]; then
+    if is_tunnel_available; then
+      echo -e "${YELLOW}[TUNNEL]${NC} Not running"
+    fi
+    return 0
+  fi
+
+  pid=$(cat "$TUNNEL_PID_FILE")
+  if kill -0 "$pid" 2>/dev/null; then
+    echo -e "${BLUE}[TUNNEL]${NC} Stopping (PID: $pid)..."
+    kill "$pid" 2>/dev/null || true
+    # cloudflared may spawn child processes, give it a moment
+    sleep 1
+    # Force kill if still running
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -9 "$pid" 2>/dev/null || true
+    fi
+    rm -f "$TUNNEL_PID_FILE"
+    echo -e "${GREEN}[TUNNEL]${NC} Stopped"
+  else
+    echo -e "${YELLOW}[TUNNEL]${NC} Process not found, cleaning up..."
+    rm -f "$TUNNEL_PID_FILE"
+  fi
+}
+
+tunnel_status() {
+  if ! is_tunnel_available; then
+    echo -e "${YELLOW}[TUNNEL]${NC} Not configured"
+    echo -e "         Run: ./bin/tunnel setup"
+    return 0
+  fi
+
+  if [ ! -f "$TUNNEL_PID_FILE" ]; then
+    echo -e "${RED}[TUNNEL]${NC} Not running"
+    return 1
+  fi
+
+  pid=$(cat "$TUNNEL_PID_FILE")
+  if kill -0 "$pid" 2>/dev/null; then
+    source "$TUNNEL_CONFIG"
+    echo -e "${GREEN}[TUNNEL]${NC} Running (PID: $pid) - https://${HOSTNAME}"
+    return 0
+  else
+    echo -e "${RED}[TUNNEL]${NC} Not running (stale PID file)"
+    rm -f "$TUNNEL_PID_FILE"
+    return 1
+  fi
+}
+
+#=============================================================================
+# Combined Commands
+#=============================================================================
+
+start() {
+  echo ""
+  echo -e "${BOLD}${CYAN}Starting Claude Agent Monitor...${NC}"
+  echo ""
+
+  start_server
+  start_tunnel
+
+  echo ""
+  echo -e "${GREEN}${BOLD}Ready!${NC}"
+  echo ""
+}
+
+stop() {
+  echo ""
+  echo -e "${BOLD}${CYAN}Stopping Claude Agent Monitor...${NC}"
+  echo ""
+
+  stop_tunnel
+  stop_server
+
+  echo ""
+}
+
+status() {
+  echo ""
+  echo -e "${BOLD}${CYAN}Claude Agent Monitor Status${NC}"
+  echo -e "${CYAN}═══════════════════════════════════════${NC}"
+  echo ""
+
+  server_status
+  tunnel_status
+
+  echo ""
+}
+
+logs() {
+  # Check which logs exist
+  has_server_log=false
+  has_tunnel_log=false
+
+  [ -f "$SERVER_LOG_FILE" ] && has_server_log=true
+  [ -f "$TUNNEL_LOG_FILE" ] && has_tunnel_log=true
+
+  if ! $has_server_log && ! $has_tunnel_log; then
+    echo "No logs found"
+    return 1
+  fi
+
+  echo -e "${BOLD}${CYAN}Tailing logs (Ctrl+C to stop)...${NC}"
+  echo ""
+
+  # Use tail to follow both log files if they exist
+  if $has_server_log && $has_tunnel_log; then
+    tail -f "$SERVER_LOG_FILE" "$TUNNEL_LOG_FILE"
+  elif $has_server_log; then
+    tail -f "$SERVER_LOG_FILE"
+  else
+    tail -f "$TUNNEL_LOG_FILE"
+  fi
+}
+
+logs_server() {
+  if [ ! -f "$SERVER_LOG_FILE" ]; then
+    echo "No server logs found"
+    return 1
+  fi
+  echo -e "${BOLD}Server logs:${NC}"
+  tail -f "$SERVER_LOG_FILE"
+}
+
+logs_tunnel() {
+  if [ ! -f "$TUNNEL_LOG_FILE" ]; then
+    echo "No tunnel logs found"
+    return 1
+  fi
+  echo -e "${BOLD}Tunnel logs:${NC}"
+  tail -f "$TUNNEL_LOG_FILE"
+}
+
+show_help() {
+  echo ""
+  echo -e "${BOLD}Claude Agent Monitor - Background Manager${NC}"
+  echo ""
+  echo "Usage: $0 {start|stop|status|logs|restart}"
+  echo ""
+  echo "Commands:"
+  echo "  start       Start server and tunnel in background"
+  echo "  stop        Stop both server and tunnel"
+  echo "  status      Show status of both processes"
+  echo "  restart     Restart both processes"
+  echo "  logs        Tail both log files"
+  echo "  logs-server Tail server logs only"
+  echo "  logs-tunnel Tail tunnel logs only"
+  echo ""
+  echo "Files:"
+  echo "  Server PID:  $SERVER_PID_FILE"
+  echo "  Server Log:  $SERVER_LOG_FILE"
+  echo "  Tunnel PID:  $TUNNEL_PID_FILE"
+  echo "  Tunnel Log:  $TUNNEL_LOG_FILE"
+  echo ""
+}
+
+#=============================================================================
+# Main
+#=============================================================================
+
+case "${1:-status}" in
+  start)
+    start
+    ;;
+  stop)
+    stop
+    ;;
+  status)
+    status
+    ;;
+  logs)
+    logs
+    ;;
+  logs-server)
+    logs_server
+    ;;
+  logs-tunnel)
+    logs_tunnel
+    ;;
+  restart)
+    stop
+    sleep 1
+    start
+    ;;
+  help|--help|-h)
+    show_help
+    ;;
+  *)
+    echo "Unknown command: $1"
+    show_help
+    exit 1
+    ;;
+esac

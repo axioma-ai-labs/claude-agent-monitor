@@ -1,5 +1,6 @@
 node_modules/
-bin/
 .monitor.pid
+.tunnel.pid
 .DS_Store
 *.log
+.tunnel/

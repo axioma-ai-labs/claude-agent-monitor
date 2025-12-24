@@ -1,0 +1,411 @@
+#!/usr/bin/env bash
+
+# Claude Agent Monitor - Remote Access Tunnel
+# Usage: ./bin/tunnel [cloudflare|tailscale|localtunnel|quick]
+
+set -e
+
+SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
+PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
+PORT="${PORT:-3456}"
+TUNNEL_CONFIG_DIR="$PROJECT_DIR/.tunnel"
+TUNNEL_PID_FILE="$TUNNEL_CONFIG_DIR/.tunnel.pid"
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m' # No Color
+
+log_info() { echo -e "${BLUE}[INFO]${NC} $1"; }
+log_success() { echo -e "${GREEN}[OK]${NC} $1"; }
+log_warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
+log_error() { echo -e "${RED}[ERROR]${NC} $1"; }
+
+# Ensure config directory exists
+mkdir -p "$TUNNEL_CONFIG_DIR"
+
+#=============================================================================
+# Cloudflare Tunnel (Recommended)
+#=============================================================================
+cloudflare_check() {
+  if ! command -v cloudflared &> /dev/null; then
+    log_error "cloudflared not found"
+    echo ""
+    echo "Install with:"
+    echo "  brew install cloudflare/cloudflare/cloudflared"
+    echo ""
+    echo "Then authenticate:"
+    echo "  cloudflared tunnel login"
+    echo ""
+    return 1
+  fi
+  return 0
+}
+
+cloudflare_setup() {
+  log_info "Cloudflare Tunnel Setup"
+  echo ""
+
+  if ! cloudflare_check; then
+    return 1
+  fi
+
+  echo "This will create a persistent tunnel that maps to your Cloudflare domain."
+  echo ""
+
+  read -p "Enter tunnel name (e.g., agent-monitor): " TUNNEL_NAME
+  read -p "Enter subdomain to use (e.g., monitor): " SUBDOMAIN
+  read -p "Enter your domain (e.g., example.com): " DOMAIN
+
+  if [ -z "$TUNNEL_NAME" ] || [ -z "$SUBDOMAIN" ] || [ -z "$DOMAIN" ]; then
+    log_error "All fields are required"
+    return 1
+  fi
+
+  HOSTNAME="${SUBDOMAIN}.${DOMAIN}"
+
+  log_info "Creating tunnel: $TUNNEL_NAME"
+  cloudflared tunnel create "$TUNNEL_NAME"
+
+  log_info "Routing DNS: $HOSTNAME -> $TUNNEL_NAME"
+  cloudflared tunnel route dns "$TUNNEL_NAME" "$HOSTNAME"
+
+  # Save config for later use
+  echo "TUNNEL_NAME=$TUNNEL_NAME" > "$TUNNEL_CONFIG_DIR/cloudflare.env"
+  echo "HOSTNAME=$HOSTNAME" >> "$TUNNEL_CONFIG_DIR/cloudflare.env"
+  echo "PORT=$PORT" >> "$TUNNEL_CONFIG_DIR/cloudflare.env"
+
+  log_success "Tunnel setup complete!"
+  echo ""
+  echo "Your dashboard will be available at: https://$HOSTNAME"
+  echo ""
+  echo "To start the tunnel, run:"
+  echo "  ./bin/tunnel cloudflare"
+}
+
+cloudflare_start() {
+  if ! cloudflare_check; then
+    return 1
+  fi
+
+  if [ -f "$TUNNEL_CONFIG_DIR/cloudflare.env" ]; then
+    source "$TUNNEL_CONFIG_DIR/cloudflare.env"
+    log_info "Starting Cloudflare tunnel: $TUNNEL_NAME"
+    log_info "Dashboard will be at: https://$HOSTNAME"
+    echo ""
+    cloudflared tunnel run --url "http://localhost:$PORT" "$TUNNEL_NAME"
+  else
+    log_warn "No saved configuration found. Running quick tunnel..."
+    cloudflare_quick
+  fi
+}
+
+cloudflare_quick() {
+  if ! cloudflare_check; then
+    return 1
+  fi
+
+  log_info "Starting quick Cloudflare tunnel (temporary URL)..."
+  echo ""
+  echo "Note: This creates a temporary URL. For a persistent subdomain,"
+  echo "run: ./bin/tunnel setup"
+  echo ""
+  cloudflared tunnel --url "http://localhost:$PORT"
+}
+
+#=============================================================================
+# Tailscale
+#=============================================================================
+tailscale_check() {
+  if ! command -v tailscale &> /dev/null; then
+    log_error "tailscale not found"
+    echo ""
+    echo "Install from: https://tailscale.com/download"
+    echo ""
+    echo "After installing:"
+    echo "  1. Install Tailscale on this Mac"
+    echo "  2. Install Tailscale on your phone"
+    echo "  3. Log in to the same account on both"
+    echo "  4. Access via: http://<tailscale-ip>:$PORT"
+    echo ""
+    return 1
+  fi
+  return 0
+}
+
+tailscale_info() {
+  if ! tailscale_check; then
+    return 1
+  fi
+
+  log_info "Tailscale Status"
+  echo ""
+
+  # Get Tailscale IP
+  TAILSCALE_IP=$(tailscale ip -4 2>/dev/null || echo "")
+
+  if [ -z "$TAILSCALE_IP" ]; then
+    log_warn "Tailscale not connected or not running"
+    echo ""
+    echo "Start Tailscale from the menu bar app or run:"
+    echo "  sudo tailscale up"
+    return 1
+  fi
+
+  log_success "Tailscale connected"
+  echo ""
+  echo "Access your dashboard from any Tailscale device at:"
+  echo ""
+  echo "  http://${TAILSCALE_IP}:${PORT}"
+  echo ""
+  echo "Or use MagicDNS (if enabled):"
+  HOSTNAME=$(tailscale status --json 2>/dev/null | grep -o '"Self":{[^}]*"DNSName":"[^"]*' | sed 's/.*"DNSName":"//' | sed 's/"$//' || echo "")
+  if [ -n "$HOSTNAME" ]; then
+    echo "  http://${HOSTNAME}:${PORT}"
+  fi
+  echo ""
+  echo "Make sure Tailscale is installed on your phone!"
+}
+
+#=============================================================================
+# LocalTunnel (npx)
+#=============================================================================
+localtunnel_start() {
+  if ! command -v npx &> /dev/null; then
+    log_error "npx not found (Node.js required)"
+    return 1
+  fi
+
+  log_info "Starting LocalTunnel..."
+  echo ""
+  echo "Note: LocalTunnel provides a temporary public URL."
+  echo "URLs are random unless you specify --subdomain"
+  echo ""
+
+  # Check for subdomain preference
+  SUBDOMAIN_FILE="$TUNNEL_CONFIG_DIR/localtunnel.subdomain"
+  if [ -f "$SUBDOMAIN_FILE" ]; then
+    SUBDOMAIN=$(cat "$SUBDOMAIN_FILE")
+    log_info "Using saved subdomain: $SUBDOMAIN"
+    npx localtunnel --port "$PORT" --subdomain "$SUBDOMAIN"
+  else
+    echo "Tip: Save a preferred subdomain with:"
+    echo "  echo 'my-agent-monitor' > $SUBDOMAIN_FILE"
+    echo ""
+    npx localtunnel --port "$PORT"
+  fi
+}
+
+#=============================================================================
+# Quick Mode (auto-detect best option)
+#=============================================================================
+quick_start() {
+  log_info "Auto-detecting best tunnel option..."
+  echo ""
+
+  # Priority: Cloudflare (saved config) > Tailscale > Cloudflare quick > LocalTunnel
+
+  # 1. Check for saved Cloudflare config
+  if [ -f "$TUNNEL_CONFIG_DIR/cloudflare.env" ] && command -v cloudflared &> /dev/null; then
+    log_success "Found Cloudflare tunnel config"
+    cloudflare_start
+    return
+  fi
+
+  # 2. Check Tailscale
+  if command -v tailscale &> /dev/null; then
+    TAILSCALE_IP=$(tailscale ip -4 2>/dev/null || echo "")
+    if [ -n "$TAILSCALE_IP" ]; then
+      log_success "Tailscale available"
+      tailscale_info
+      return
+    fi
+  fi
+
+  # 3. Cloudflare quick tunnel
+  if command -v cloudflared &> /dev/null; then
+    log_success "Using Cloudflare quick tunnel"
+    cloudflare_quick
+    return
+  fi
+
+  # 4. LocalTunnel fallback
+  if command -v npx &> /dev/null; then
+    log_success "Using LocalTunnel"
+    localtunnel_start
+    return
+  fi
+
+  log_error "No tunnel providers available!"
+  echo ""
+  echo "Install one of the following:"
+  echo ""
+  echo "  Cloudflare Tunnel (recommended):"
+  echo "    brew install cloudflare/cloudflare/cloudflared"
+  echo ""
+  echo "  Tailscale (VPN mesh):"
+  echo "    https://tailscale.com/download"
+  echo ""
+  echo "  LocalTunnel (requires Node.js):"
+  echo "    npm install -g localtunnel"
+}
+
+#=============================================================================
+# Stop tunnel
+#=============================================================================
+stop_tunnel() {
+  if [ -f "$TUNNEL_PID_FILE" ]; then
+    pid=$(cat "$TUNNEL_PID_FILE")
+    if kill -0 "$pid" 2>/dev/null; then
+      log_info "Stopping tunnel (PID: $pid)"
+      kill "$pid"
+      rm "$TUNNEL_PID_FILE"
+      log_success "Tunnel stopped"
+    else
+      rm "$TUNNEL_PID_FILE"
+      log_warn "Tunnel process not found, cleaned up PID file"
+    fi
+  else
+    log_warn "No tunnel PID file found"
+    echo "If a tunnel is running in foreground, press Ctrl+C to stop it"
+  fi
+}
+
+#=============================================================================
+# Status
+#=============================================================================
+show_status() {
+  echo ""
+  echo "Claude Agent Monitor - Remote Access Status"
+  echo "============================================"
+  echo ""
+  echo "Monitor Port: $PORT"
+  echo ""
+
+  # Check monitor status
+  MONITOR_PID_FILE="$PROJECT_DIR/.monitor.pid"
+  if [ -f "$MONITOR_PID_FILE" ]; then
+    monitor_pid=$(cat "$MONITOR_PID_FILE")
+    if kill -0 "$monitor_pid" 2>/dev/null; then
+      log_success "Monitor is running (PID: $monitor_pid)"
+    else
+      log_warn "Monitor PID file exists but process not running"
+    fi
+  else
+    log_warn "Monitor is not running"
+    echo "Start with: ./bin/monitor start"
+  fi
+
+  echo ""
+  echo "Available Tunnel Providers:"
+  echo ""
+
+  # Cloudflare
+  if command -v cloudflared &> /dev/null; then
+    echo -e "  ${GREEN}[INSTALLED]${NC} Cloudflare Tunnel"
+    if [ -f "$TUNNEL_CONFIG_DIR/cloudflare.env" ]; then
+      source "$TUNNEL_CONFIG_DIR/cloudflare.env"
+      echo "              Configured: https://$HOSTNAME"
+    fi
+  else
+    echo -e "  ${YELLOW}[NOT INSTALLED]${NC} Cloudflare Tunnel"
+  fi
+
+  # Tailscale
+  if command -v tailscale &> /dev/null; then
+    TAILSCALE_IP=$(tailscale ip -4 2>/dev/null || echo "")
+    if [ -n "$TAILSCALE_IP" ]; then
+      echo -e "  ${GREEN}[CONNECTED]${NC} Tailscale: http://${TAILSCALE_IP}:${PORT}"
+    else
+      echo -e "  ${YELLOW}[INSTALLED]${NC} Tailscale (not connected)"
+    fi
+  else
+    echo -e "  ${YELLOW}[NOT INSTALLED]${NC} Tailscale"
+  fi
+
+  # LocalTunnel
+  if command -v npx &> /dev/null; then
+    echo -e "  ${GREEN}[AVAILABLE]${NC} LocalTunnel (via npx)"
+  else
+    echo -e "  ${YELLOW}[NOT AVAILABLE]${NC} LocalTunnel (Node.js not installed)"
+  fi
+
+  echo ""
+}
+
+#=============================================================================
+# Help
+#=============================================================================
+show_help() {
+  echo ""
+  echo "Claude Agent Monitor - Remote Access Tunnel"
+  echo "============================================"
+  echo ""
+  echo "Usage: ./bin/tunnel [command]"
+  echo ""
+  echo "Commands:"
+  echo "  (no args)     Auto-detect and start best available tunnel"
+  echo "  cloudflare    Start Cloudflare tunnel (uses saved config or quick mode)"
+  echo "  tailscale     Show Tailscale connection info"
+  echo "  localtunnel   Start LocalTunnel"
+  echo "  setup         Interactive Cloudflare tunnel setup (persistent subdomain)"
+  echo "  status        Show tunnel provider status"
+  echo "  stop          Stop background tunnel"
+  echo "  help          Show this help"
+  echo ""
+  echo "Examples:"
+  echo ""
+  echo "  # Quick start (auto-detect):"
+  echo "  ./bin/tunnel"
+  echo ""
+  echo "  # Setup persistent Cloudflare tunnel:"
+  echo "  ./bin/tunnel setup"
+  echo ""
+  echo "  # Check what's available:"
+  echo "  ./bin/tunnel status"
+  echo ""
+  echo "Recommended Setup (Cloudflare Tunnel):"
+  echo ""
+  echo "  1. brew install cloudflare/cloudflare/cloudflared"
+  echo "  2. cloudflared tunnel login"
+  echo "  3. ./bin/tunnel setup"
+  echo "  4. ./bin/tunnel cloudflare"
+  echo ""
+}
+
+#=============================================================================
+# Main
+#=============================================================================
+case "${1:-quick}" in
+  cloudflare|cf)
+    cloudflare_start
+    ;;
+  tailscale|ts)
+    tailscale_info
+    ;;
+  localtunnel|lt)
+    localtunnel_start
+    ;;
+  setup)
+    cloudflare_setup
+    ;;
+  quick|"")
+    quick_start
+    ;;
+  stop)
+    stop_tunnel
+    ;;
+  status)
+    show_status
+    ;;
+  help|--help|-h)
+    show_help
+    ;;
+  *)
+    echo "Unknown command: $1"
+    show_help
+    exit 1
+    ;;
+esac
