@@ -63,7 +63,7 @@ This auto-detects if you have a tunnel configured and enables remote access auto
 monitor-local
 ```
 
-### Background Server (daemon mode)
+### Background Server (nohup mode)
 
 ```bash
 ./bin/monitor start    # Start in background
@@ -73,6 +73,48 @@ monitor-local
 ```
 
 Then open http://localhost:3456 in your browser.
+
+**Note:** This mode uses `nohup` and may not survive macOS screen lock. For persistent background operation, use the launchd daemon mode below.
+
+### Persistent Daemon Mode (Survives Screen Lock)
+
+For scenarios where you need the monitor to keep running when your Mac is locked (e.g., monitoring remote agents), use the launchd daemon mode:
+
+```bash
+# One-time installation
+./bin/daemon install
+
+# Start the daemon
+./bin/daemon start
+
+# Check status
+./bin/daemon status
+
+# Stop when done
+./bin/daemon stop
+
+# Optional: Enable auto-start at login
+./bin/daemon autostart
+```
+
+**Why use daemon mode?**
+- Survives macOS screen lock (nohup processes get killed during sleep)
+- Auto-restarts on crash or failure
+- Proper macOS service integration via launchd
+- Optional auto-start at login
+
+**Daemon Commands:**
+```bash
+./bin/daemon install      # Install as launchd service
+./bin/daemon uninstall    # Remove the service
+./bin/daemon start        # Start the daemon
+./bin/daemon stop         # Stop the daemon
+./bin/daemon restart      # Restart the daemon
+./bin/daemon status       # Check daemon status
+./bin/daemon logs         # Tail log files
+./bin/daemon autostart    # Enable auto-start at login
+./bin/daemon noautostart  # Disable auto-start at login
+```
 
 ## Configuration
 
