@@ -3,16 +3,16 @@
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>com.gromdimon.claude-monitor-server</string>
+    <string>com.{{USERNAME}}.claude-monitor-server</string>
 
     <key>ProgramArguments</key>
     <array>
         <string>/opt/homebrew/bin/node</string>
-        <string>/Users/gromdimon/Working/claude-agent-monitor/server.js</string>
+        <string>{{INSTALL_PATH}}/server.js</string>
     </array>
 
     <key>WorkingDirectory</key>
-    <string>/Users/gromdimon/Working/claude-agent-monitor</string>
+    <string>{{INSTALL_PATH}}</string>
 
     <key>EnvironmentVariables</key>
     <dict>
@@ -32,10 +32,10 @@
     </dict>
 
     <key>StandardOutPath</key>
-    <string>/Users/gromdimon/Working/claude-agent-monitor/.monitor.log</string>
+    <string>{{INSTALL_PATH}}/.monitor.log</string>
 
     <key>StandardErrorPath</key>
-    <string>/Users/gromdimon/Working/claude-agent-monitor/.monitor.log</string>
+    <string>{{INSTALL_PATH}}/.monitor.log</string>
 
     <key>ProcessType</key>
     <string>Background</string>

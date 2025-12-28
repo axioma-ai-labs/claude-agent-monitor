@@ -4,3 +4,7 @@ node_modules/
 .DS_Store
 *.log
 .tunnel/
+
+# User-specific launchd configuration
+launchd/
+bin/daemon

@@ -78,24 +78,7 @@ Then open http://localhost:3456 in your browser.
 
 ### Persistent Daemon Mode (Survives Screen Lock)
 
-For scenarios where you need the monitor to keep running when your Mac is locked (e.g., monitoring remote agents), use the launchd daemon mode:
-
-```bash
-# One-time installation
-./bin/daemon install
-
-# Start the daemon
-./bin/daemon start
-
-# Check status
-./bin/daemon status
-
-# Stop when done
-./bin/daemon stop
-
-# Optional: Enable auto-start at login
-./bin/daemon autostart
-```
+For scenarios where you need the monitor to keep running when your Mac is locked (e.g., monitoring remote agents), use the launchd daemon mode.
 
 **Why use daemon mode?**
 - Survives macOS screen lock (nohup processes get killed during sleep)
@@ -103,8 +86,31 @@ For scenarios where you need the monitor to keep running when your Mac is locked
 - Proper macOS service integration via launchd
 - Optional auto-start at login
 
+**Initial Setup:**
+
+```bash
+# 1. Copy the example daemon script
+cp examples/daemon.sh bin/daemon
+chmod +x bin/daemon
+
+# 2. Generate your personalized launchd plist files
+./bin/daemon generate
+
+# 3. Install as launchd service
+./bin/daemon install
+
+# 4. Start the daemon
+./bin/daemon start
+
+# 5. Check status
+./bin/daemon status
+```
+
+The `generate` command creates plist files in `launchd/` with your username and paths automatically filled in.
+
 **Daemon Commands:**
 ```bash
+./bin/daemon generate     # Generate launchd plist files from examples
 ./bin/daemon install      # Install as launchd service
 ./bin/daemon uninstall    # Remove the service
 ./bin/daemon start        # Start the daemon
@@ -125,13 +131,23 @@ The server watches `/tmp/claude/` by default. You can modify the following envir
 ## File Structure
 
 ```
-agent-monitor/
+claude-agent-monitor/
 |-- server.js         # Node.js server with file watching + WebSocket
 |-- package.json      # Dependencies (ws, chokidar)
 |-- public/
 |   |-- index.html    # Main HTML structure
 |   |-- styles.css    # Brutalist/terminal styles
 |   |-- app.js        # Client-side JavaScript
+|-- bin/
+|   |-- serve         # Start server (with optional tunnel)
+|   |-- monitor       # Background server control (nohup mode)
+|   |-- tunnel        # Remote access tunnel management
+|   |-- daemon        # Launchd daemon control (user-generated)
+|-- examples/
+|   |-- daemon.sh                           # Template daemon control script
+|   |-- com.user.claude-monitor-server.plist  # Template server plist
+|   |-- com.user.claude-monitor-tunnel.plist  # Template tunnel plist
+|-- launchd/          # User-generated plist files (gitignored)
 |-- README.md         # This file
 ```
 
