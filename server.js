@@ -10,6 +10,7 @@ const fs = require('fs');
 const path = require('path');
 const { WebSocketServer } = require('ws');
 const chokidar = require('chokidar');
+const { execSync } = require('child_process');
 
 // Configuration
 const PORT = process.env.PORT || 3456;
@@ -28,6 +29,109 @@ const phases = new Map();
 
 // Track which task files we've already parsed for Greg data
 const parsedGregTasks = new Set();
+
+// Cache for Claude process PIDs (refresh periodically)
+let claudeProcessCache = {
+  pids: new Set(),
+  lastUpdate: 0,
+  ttl: 5000, // Refresh every 5 seconds
+};
+
+/**
+ * Get list of running Claude process PIDs
+ * Uses process table to find active claude processes
+ */
+function getRunningClaudePids() {
+  const now = Date.now();
+
+  // Return cached result if still valid
+  if (now - claudeProcessCache.lastUpdate < claudeProcessCache.ttl) {
+    return claudeProcessCache.pids;
+  }
+
+  try {
+    // Find all claude-related processes
+    // Look for: 'claude' binary, node running claude-code CLI
+    const output = execSync(
+      "ps aux | grep -E 'claude|@anthropic-ai/claude-code' | grep -v grep | awk '{print $2}'",
+      { encoding: 'utf-8', timeout: 5000 }
+    );
+
+    const pids = new Set(
+      output.trim().split('\n').filter(p => p).map(p => parseInt(p, 10))
+    );
+
+    claudeProcessCache.pids = pids;
+    claudeProcessCache.lastUpdate = now;
+
+    return pids;
+  } catch (e) {
+    // On error, return empty set (assume nothing running)
+    return new Set();
+  }
+}
+
+/**
+ * Check if any Claude process is actively running
+ */
+function hasActiveClaudeProcesses() {
+  const pids = getRunningClaudePids();
+  return pids.size > 0;
+}
+
+/**
+ * Detect task completion from file content
+ * Returns: 'completed' | 'error' | 'running' | 'unknown'
+ */
+function detectTaskStatusFromContent(content) {
+  if (!content) return 'unknown';
+
+  // Check for Greg phase completion markers (most reliable)
+  if (content.includes('[GREG_PHASE_OUTPUT]') && content.includes('[/GREG_PHASE_OUTPUT]')) {
+    // Parse the status from the Greg output
+    const statusMatch = content.match(/\[GREG_PHASE_OUTPUT\][\s\S]*?status:\s*(completed|failed|needs_retry)[\s\S]*?\[\/GREG_PHASE_OUTPUT\]/);
+    if (statusMatch) {
+      const status = statusMatch[1];
+      if (status === 'completed') return 'completed';
+      if (status === 'failed') return 'error';
+      if (status === 'needs_retry') return 'running'; // Still in progress
+    }
+    return 'completed'; // Has Greg output block = task finished
+  }
+
+  // Check for explicit completion markers
+  const completionMarkers = [
+    '--- RESULT ---',
+    'Task completed successfully',
+    'Successfully completed',
+    '✓ Done',
+    'Finished processing',
+  ];
+
+  const errorMarkers = [
+    'Task failed',
+    'Fatal error',
+    'Unrecoverable error',
+    'CRITICAL ERROR',
+  ];
+
+  // Check last portion of content for markers
+  const lastPortion = content.slice(-5000);
+
+  for (const marker of errorMarkers) {
+    if (lastPortion.includes(marker)) {
+      return 'error';
+    }
+  }
+
+  for (const marker of completionMarkers) {
+    if (lastPortion.includes(marker)) {
+      return 'completed';
+    }
+  }
+
+  return 'unknown';
+}
 
 // MIME types for static files
 const MIME_TYPES = {
@@ -366,16 +470,44 @@ function parseTaskFile(filePath) {
       }
     }
 
-    // Determine status based on file age and content
+    // IMPROVED STATUS DETECTION:
+    // 1. First check content for explicit completion/error markers
+    // 2. Then check if any Claude processes are still running
+    // 3. Use file age as a secondary signal, not primary
     const fileAge = Date.now() - stats.mtime.getTime();
-    const isRecent = fileAge < 60000; // Updated in last minute
+    const isRecent = fileAge < 30000; // Updated in last 30 seconds
+    const isStale = fileAge > 300000; // Not updated in 5 minutes
 
-    if (errorCount > 0 && !isRecent) {
+    // Check content for completion markers (most reliable)
+    const contentStatus = detectTaskStatusFromContent(content);
+
+    if (contentStatus === 'completed') {
+      status = 'completed';
+    } else if (contentStatus === 'error') {
       status = 'error';
-    } else if (!isRecent && status !== 'completed') {
-      status = 'completed'; // Assume completed if not recently updated
-    } else if (isRecent) {
-      status = 'running';
+    } else {
+      // Content didn't have clear markers, use heuristics
+      const hasClaudeProcesses = hasActiveClaudeProcesses();
+
+      if (isStale) {
+        // File hasn't been updated in 5+ minutes
+        // If no Claude processes running, definitely completed
+        // If Claude running but file stale, likely completed (different task)
+        status = errorCount > 5 ? 'error' : 'completed';
+      } else if (!isRecent && !hasClaudeProcesses) {
+        // File not recently updated AND no Claude processes running
+        status = errorCount > 5 ? 'error' : 'completed';
+      } else if (isRecent && hasClaudeProcesses) {
+        // File recently updated AND Claude processes running
+        status = 'running';
+      } else if (isRecent) {
+        // File recently updated but no Claude processes
+        // Could be a just-finished task - check error count
+        status = errorCount > 5 ? 'error' : 'completed';
+      } else {
+        // Not recent, but Claude processes exist (different task running)
+        status = 'completed';
+      }
     }
 
     // Generate summary from tool calls
