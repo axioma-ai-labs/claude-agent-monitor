@@ -122,6 +122,24 @@ The `generate` command creates plist files in `launchd/` with your username and 
 ./bin/daemon noautostart  # Disable auto-start at login
 ```
 
+**Shell Alias (Recommended):**
+
+Add this to your `~/.zshrc` or `~/.bashrc` for quick access:
+
+```bash
+# Claude Agent Monitor
+alias claude-monitor="/path/to/claude-agent-monitor/bin/daemon"
+```
+
+Then reload your shell (`source ~/.zshrc`) and use:
+
+```bash
+claude-monitor start      # Start the monitor
+claude-monitor stop       # Stop the monitor
+claude-monitor status     # Check status
+claude-monitor logs       # Tail logs
+```
+
 ## Configuration
 
 The server watches `/tmp/claude/` by default. You can modify the following environment variables:
